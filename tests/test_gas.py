@@ -446,3 +446,38 @@ def test_rejected_login_is_not_retried_until_the_credentials_change(gas, monkeyp
     gas.password = "changed"
     settle(gas, SUNDAY + 2 * DAY)
     assert len(calls) == 2
+
+
+# --- Run time, shared over the bus ---
+
+def test_runtime_returns_days_in_range(state):
+    from sensi_agent.runtime import RunTime
+    rt = RunTime(state)
+    state["thermostats"]["a"] = {"name": "Hallway"}
+    state["gas"]["days"] = {d: {"watched": 86400, "boiler": 3600, "thermostats": {"Hallway": 3600}}
+                            for d in ("2026-01-09", "2026-01-10", "2026-01-11")}
+    out = rt.runtime("2026-01-10", "2026-01-12")
+    assert sorted(out["days"]) == ["2026-01-10", "2026-01-11"] and out["thermostats"] == ["Hallway"]
+    assert out["days"]["2026-01-10"] == {"watched": 86400, "boiler": 3600, "thermostats": {"Hallway": 3600}}
+
+
+@pytest.mark.parametrize("first, stop", [("2026-01-12", "2026-01-10"), ("yesterday", "2026-01-10"),
+                                         ("2024-01-01", "2026-12-01")])
+def test_runtime_rejects_bad_dates(state, first, stop):
+    from sensi_agent.runtime import RunTime
+    with pytest.raises(ValueError):
+        RunTime(state).runtime(first, stop)
+
+
+def test_runtime_records_without_national_grid(state):
+    from sensi_agent.runtime import RunTime
+    rt, start = RunTime(state), ts("2026-01-10T08:00")
+    rt.observe({"a": thermostat("Hallway", 100, start)}, start)
+    rt.observe({"a": thermostat("Hallway", 0, start + 60)}, start + 60)
+    assert state["gas"]["days"]["2026-01-10"]["boiler"] == 60
+
+
+def test_runtime_tool_exists_without_national_grid(state):
+    from sensi_agent.runtime import RunTime
+    tools = {t.name for t in bus_tools(Runtime("sensi"), Watcher(state, 10), state, None, RunTime(state))}
+    assert "sensi_runtime" in tools and "sensi_gas_cost" not in tools

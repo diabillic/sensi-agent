@@ -26,16 +26,15 @@ from py_nationalgrid import InvalidAuthError, NationalGridClient, NationalGridCo
 
 from .findings import Finding
 from .notice import Message, Section
+from .runtime import RunTime
 from .state import State
-from .watch import GAP, _duration, action
+from .watch import _duration
 
 log = logging.getLogger(__name__)
 logging.getLogger("py_nationalgrid").setLevel(logging.WARNING)  # its debug output names the account
 
 AUTHOR = "Sensi agent"
-HEATING = ("heat", "aux")
 DAY = 86400
-KEEP_DAYS = 800  # two heating seasons and a bit
 KEEP_BILLS = 36
 RECENT_BILLS = 12  # enough for a full year of seasons, and rates older than that have moved on
 FETCH_EVERY = DAY  # a bill arrives monthly, so there's no reason to sign in more often
@@ -178,8 +177,10 @@ def _short(day: str) -> str:
 
 
 class Gas:
-    def __init__(self, state: State, username: str, password: str, send, report_day: int = 6, report_hour: int = 8):
+    def __init__(self, state: State, username: str, password: str, send, report_day: int = 6, report_hour: int = 8,
+                 runtime: RunTime | None = None):
         self.state = state
+        self.runtime = runtime or RunTime(state)
         self.username, self.password = username, password
         self.send = send  # delivers a Message, True when it got through
         self.report_day, self.report_hour = report_day, report_hour
@@ -190,36 +191,9 @@ class Gas:
     def data(self) -> dict:
         return self.state["gas"]
 
-    # --- Run time ---
-
+    # --- Run time: recorded by RunTime, kept here for the older callers ---
     def observe(self, thermostats: dict, now: float | None = None) -> None:
-        """Called with each state event. The time since the last one counts as whatever was happening
-        then: the boiler for either thermostat calling, since they share it. Time the agent wasn't
-        watching counts as neither, so a bill's share of it can be allowed for."""
-        now = time.time() if now is None else now
-        calling = sorted(e["name"] for e in thermostats.values()
-                         if action(e.get("state") or {}) in HEATING and now - e.get("seen", 0) < GAP
-                         and str((e.get("state") or {}).get("status")).lower() == "online")
-        last = self.data.get("last")
-        if last and 0 < now - last["at"] < GAP:
-            self._add(last["at"], now, last["calling"])
-        self.data["last"] = {"at": now, "calling": calling}
-
-    def _add(self, start: float, end: float, calling: list[str]) -> None:
-        days = self.data.setdefault("days", {})
-        while start < end:
-            local = datetime.fromtimestamp(start)
-            midnight = datetime.combine(local.date() + timedelta(days=1), clock()).timestamp()
-            part = min(end, midnight) - start
-            entry = days.setdefault(local.date().isoformat(), {"watched": 0, "boiler": 0, "thermostats": {}})
-            entry["watched"] += part
-            if calling:
-                entry["boiler"] += part
-                for name in calling:
-                    entry["thermostats"][name] = entry["thermostats"].get(name, 0) + part
-            start += part
-        for old in sorted(days)[:-KEEP_DAYS]:
-            del days[old]
+        self.runtime.observe(thermostats, now)
 
     def _login_hash(self) -> str:
         return hashlib.sha256(f"{self.username}:{self.password}".encode()).hexdigest()
