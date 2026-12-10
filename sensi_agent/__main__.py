@@ -11,7 +11,6 @@ from . import health
 from .bus import Approvals, BusTool, Runtime, schema, serve_mcp
 from .config import Config
 from .findings import Finding
-from .gas import Gas
 from .runtime import RunTime
 from .notify import Notifier
 from .sensi import AuthRejected, Feed, Tokens
@@ -25,8 +24,7 @@ MAX_BACKOFF = 300
 LOGIN_ADVICE = "sign in at manager.sensicomfort.com and set a new SENSI_REFRESH_TOKEN (see README)"
 
 
-def bus_tools(runtime: Runtime, watcher: Watcher, state: State, gas: Gas | None = None,
-              run_time: RunTime | None = None) -> list[BusTool]:
+def bus_tools(runtime: Runtime, watcher: Watcher, state: State, run_time: RunTime | None = None) -> list[BusTool]:
     """What the assistant may call: all read-only. Nothing in this agent can change a thermostat."""
 
     def status() -> dict:
@@ -38,16 +36,12 @@ def bus_tools(runtime: Runtime, watcher: Watcher, state: State, gas: Gas | None 
             changes = [c for c in changes if c["thermostat"].lower() == thermostat.lower()]
         return {"changes": changes[-max(1, min(int(limit), 500)):]}
 
-    extra = [BusTool("sensi_gas_cost", "Sensi: rough cost of running the heat: boiler hours from the thermostats, "
-                     "priced from National Grid gas bills, with the recent bills.",
-                     schema({"days": {"type": "integer", "description": "Days to cover, including today, at most "
-                                      "365 (default 7)"}}), lambda days=7: gas.status(days))] if gas else []
-    run_time = run_time or (gas.runtime if gas else RunTime(state))
-    extra.append(BusTool("sensi_runtime", "Sensi: seconds the boiler ran and each thermostat called for heat, per "
+    run_time = run_time or RunTime(state)
+    extra = [BusTool("sensi_runtime", "Sensi: seconds the boiler ran and each thermostat called for heat, per "
                          "day, with the seconds watched, for any days in the last 800.",
                          schema({"first": {"type": "string", "description": "First day, YYYY-MM-DD"},
                                  "stop": {"type": "string", "description": "Day after the last, YYYY-MM-DD"}},
-                                ["first", "stop"]), run_time.runtime))
+                                ["first", "stop"]), run_time.runtime)]
     return runtime.common_tools(check_is_destructive=False) + extra + [
         BusTool("sensi_status", "Sensi: each thermostat's room temperature, humidity, mode, set temperatures, "
                 "and whether the heat or AC is running.", schema(), status),
@@ -60,10 +54,10 @@ def bus_tools(runtime: Runtime, watcher: Watcher, state: State, gas: Gas | None 
 
 class Agent:
     def __init__(self, cfg: Config, feed: Feed, watcher: Watcher, notifier: Notifier, state: State, runtime: Runtime,
-                 gas: Gas | None = None):
+                 run_time: RunTime | None = None):
         self.cfg, self.feed, self.watcher, self.notifier, self.state = cfg, feed, watcher, notifier, state
-        self.runtime, self.gas = runtime, gas
-        self.run_time = gas.runtime if gas else RunTime(state)
+        self.runtime = runtime
+        self.run_time = run_time or RunTime(state)
         self.connected, self.login_bad = False, False
         self.backoff, self.last_try = TICK, 0.0
         self.last_data = self.quiet_since = time.time()
@@ -111,7 +105,7 @@ class Agent:
             self.run_time.observe(self.watcher.thermostats)
 
     def problems(self, now: float) -> list[Finding]:
-        found = self.gas.problems(now) if self.gas else []
+        found = []
         if self.login_bad:
             found.append(Finding("cloud:login", f"Sensi rejected the login: {LOGIN_ADVICE}", "error"))
         if now - self.last_data >= self.cfg.offline_grace_minutes * 60:
@@ -127,8 +121,6 @@ class Agent:
         problems = self.problems(now)
         changed = self.notifier.problems(problems)
         self.runtime.record(problems, None)
-        if self.gas and self.gas.tick(now):
-            changed = True
         if got or changed:
             self.state.save()
 
@@ -152,19 +144,15 @@ def main() -> None:
     runtime = Runtime("sensi", revision=_revision())
     feed = Feed(Tokens(cfg.client_id, cfg.client_secret, cfg.refresh_token, cfg.tokens_path))
     run_time = RunTime(state)
-    gas = None
-    if cfg.nationalgrid_username:
-        gas = Gas(state, cfg.nationalgrid_username, cfg.nationalgrid_password, notifier.outbox.send,
-                  cfg.gas_report_day, cfg.gas_report_hour, run_time)
     health.reset()
     if cfg.bus_token and cfg.bus_port:
         # No destructive tools, so no approval channel is needed.
-        serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, bus_tools(runtime, watcher, state, gas, run_time),
+        serve_mcp("0.0.0.0", cfg.bus_port, cfg.bus_token, bus_tools(runtime, watcher, state, run_time),
                   "sensi-agent", Approvals("sensi", [], mode="client"))
         health.endpoint("agent bus", f"http://127.0.0.1:{cfg.bus_port}/health")
-    log.info("Starting: events=%s resync=%ss grace=%smin bus=%s gas=%s", ",".join(cfg.events), cfg.resync_seconds,
-             cfg.offline_grace_minutes, bool(cfg.bus_token), bool(gas))
-    Agent(cfg, feed, watcher, notifier, state, runtime, gas).run()
+    log.info("Starting: events=%s resync=%ss grace=%smin bus=%s", ",".join(cfg.events), cfg.resync_seconds,
+             cfg.offline_grace_minutes, bool(cfg.bus_token))
+    Agent(cfg, feed, watcher, notifier, state, runtime, run_time).run()
 
 
 def _revision() -> str:
